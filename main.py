@@ -3,6 +3,7 @@ import ctypes
 import json
 import math
 import os
+import re
 import struct
 import threading
 import time
@@ -11,9 +12,15 @@ import webbrowser
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from tkinter import filedialog, messagebox
+from urllib.parse import urlparse
 
 import customtkinter as ctk
 import requests
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
 
 DATA_FILE = "sites.json"
 ICON_FILE = "app_icon.ico"
@@ -25,6 +32,11 @@ DEFAULT_SITES = [
 ]
 
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+
+DOMAIN_RE = re.compile(
+    r"^(?:localhost|\d{1,3}(?:\.\d{1,3}){3}|(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+(?:[a-z]{2,63}|xn--[a-z0-9]{2,59}))$",
+    re.IGNORECASE,
+)
 
 # Палитра в стиле современных дашбордов (Vercel / Linear)
 C = {
@@ -77,6 +89,53 @@ def lerp_color(c1: str, c2: str, t: float) -> str:
     return f"#{r:02x}{g:02x}{b:02x}"
 
 
+def normalize_and_validate_url(raw: str) -> tuple[str | None, str | None]:
+    """Проверяет корректность URL и приводит его к единому формату."""
+    text = raw.strip()
+    if not text:
+        return None, "Введите адрес сайта."
+    if any(ch.isspace() for ch in text):
+        return None, "Адрес сайта не должен содержать пробелы."
+    if any(ch in text for ch in "<>\"'{}|\\^`"):
+        return None, "Адрес содержит недопустимые символы."
+
+    if not text.startswith(("http://", "https://")):
+        text = "https://" + text
+
+    parsed = urlparse(text)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return None, "Некорректный формат URL. Пример: vk.com или https://example.com"
+
+    host = parsed.hostname.lower()
+    if any(ord(ch) > 127 and not ch.isalpha() for ch in host):
+        return None, "Домен содержит недопустимые символы (например, эмодзи)."
+
+    try:
+        ascii_host = host.encode("idna").decode("ascii")
+    except UnicodeError:
+        return None, "Некорректное доменное имя."
+
+    if re.fullmatch(r"\d{1,3}(?:\.\d{1,3}){3}", ascii_host):
+        if not all(0 <= int(part) <= 255 for part in ascii_host.split(".")):
+            return None, "Некорректный IP-адрес."
+    elif not DOMAIN_RE.fullmatch(ascii_host):
+        return None, "Некорректный домен. Пример: ya.ru или https://github.com"
+
+    try:
+        port = parsed.port
+    except ValueError:
+        return None, "Некорректный порт в адресе."
+
+    netloc = f"{host}:{port}" if port else host
+    path = parsed.path or ""
+    if path == "/":
+        path = ""
+    normalized = f"{parsed.scheme.lower()}://{netloc}{path}"
+    if parsed.query:
+        normalized += f"?{parsed.query}"
+    return normalized, None
+
+
 def _point_to_segment_dist(px: float, py: float, x1: float, y1: float, x2: float, y2: float) -> float:
     dx, dy = x2 - x1, y2 - y1
     length_sq = dx * dx + dy * dy
@@ -93,7 +152,6 @@ def generate_app_icon(path: str):
     half_box = 14.5
     radius = 6.5
 
-    # Ломаная линия пульса (мониторинг аптайма)
     pulse_pts = [
         (4.5, 17.0),
         (9.5, 17.0),
@@ -105,7 +163,6 @@ def generate_app_icon(path: str):
     ]
 
     xor_bytes = bytearray()
-    # В BMP строки идут снизу вверх, порядок каналов: B, G, R, A
     for y in range(size - 1, -1, -1):
         for x in range(size):
             qx = abs(x - center) - (half_box - radius)
@@ -117,13 +174,11 @@ def generate_app_icon(path: str):
                 xor_bytes.extend((0, 0, 0, 0))
                 continue
 
-            # Темный градиент фона
             grad = y / (size - 1)
             r = 22 * (1 - grad) + 11 * grad
             g = 26 * (1 - grad) + 14 * grad
             b = 38 * (1 - grad) + 22 * grad
 
-            # Тонкая неоновая рамка по контуру
             if -1.5 < sdf < 0.2:
                 edge = 1.0 - abs(sdf + 0.65) / 0.85
                 edge = max(0.0, min(1.0, edge)) * 0.55
@@ -131,7 +186,6 @@ def generate_app_icon(path: str):
                 g = g * (1 - edge) + 185 * edge
                 b = b * (1 - edge) + 129 * edge
 
-            # Расстояние до линии пульса
             min_d = 999.0
             for i in range(len(pulse_pts) - 1):
                 x1, y1 = pulse_pts[i]
@@ -140,14 +194,12 @@ def generate_app_icon(path: str):
                 if d < min_d:
                     min_d = d
 
-            # Мягкое свечение вокруг линии
             if min_d < 4.5:
                 glow = ((4.5 - min_d) / 4.5) ** 2 * 0.45
                 r = r * (1 - glow) + 16 * glow
                 g = g * (1 - glow) + 185 * glow
                 b = b * (1 - glow) + 129 * glow
 
-            # Четкая линия пульса
             if min_d < 1.85:
                 line = max(0.0, min(1.0, (1.85 - min_d) / 0.85))
                 r = r * (1 - line) + 52 * line
@@ -178,19 +230,17 @@ def generate_app_icon(path: str):
 
 class SiteMonitorApp(ctk.CTk):
     def __init__(self):
-        # Чтобы Windows показал нашу иконку на панели задач, а не иконку Python
         try:
-            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("sitemonitor.app.v3")
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("sitemonitor.app.v4")
         except Exception:
             pass
 
         super().__init__()
-        self.title("SiteMonitor — Мониторинг доступности сайтов")
-        self.geometry("1040x700")
-        self.minsize(920, 580)
+        self.title("SiteMonitor v2.0 — Мониторинг доступности сайтов")
+        self.geometry("1080x740")
+        self.minsize(960, 620)
         self.configure(fg_color=C["bg"])
 
-        # Подготавливаем иконку и плавное появление окна
         self.icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ICON_FILE)
         try:
             if not os.path.exists(self.icon_path):
@@ -204,9 +254,13 @@ class SiteMonitorApp(ctk.CTk):
         self.results = {}
         self.row_widgets = {}
         self.pending_urls = set()
+        self.event_logs = []
+        self.log_window = None
+        self.log_textbox = None
 
         self.is_checking = False
         self.auto_job = None
+        self.last_beep_ts = 0.0
 
         # Состояние анимаций
         self.pulse_phase = 0.0
@@ -227,12 +281,13 @@ class SiteMonitorApp(ctk.CTk):
         self.font_body_bold = ctk.CTkFont(family="Segoe UI", size=13, weight="bold")
         self.font_small = ctk.CTkFont(family="Segoe UI", size=12)
         self.font_tiny = ctk.CTkFont(family="Segoe UI", size=11, weight="bold")
+        self.font_mono = ctk.CTkFont(family="Consolas", size=12)
 
         self.build_ui()
         self.render_all_rows()
         self.update_stats(animate=False)
+        self.add_log("INFO", f"Приложение запущено. Загружено сайтов: {len(self.sites)}")
 
-        # CustomTkinter ставит свою иконку спустя 200 мс, поэтому применяем нашу через 260 мс
         self.after(260, self._apply_window_icon)
         self._fade_in(0.0)
         self._animate_radar()
@@ -258,7 +313,6 @@ class SiteMonitorApp(ctk.CTk):
         if not self.winfo_exists():
             return
 
-        # Цвет индикатора зависит от текущего состояния
         if self.is_checking or self.pending_urls:
             base_color = C["accent"]
         elif any(self.results.get(u, {}).get("tag") == "err" for u in self.sites):
@@ -279,6 +333,125 @@ class SiteMonitorApp(ctk.CTk):
 
         self.after(32, self._animate_radar)
 
+    def add_log(self, level: str, message: str):
+        ts = datetime.now().strftime("%H:%M:%S")
+        line = f"[{ts}] [{level}] {message}"
+        self.event_logs.append(line)
+        if len(self.event_logs) > 300:
+            self.event_logs = self.event_logs[-300:]
+        self._refresh_log_window()
+
+    def _refresh_log_window(self):
+        if self.log_window is None or not self.log_window.winfo_exists():
+            return
+        if self.log_textbox is None:
+            return
+        self.log_textbox.configure(state="normal")
+        self.log_textbox.delete("1.0", "end")
+        self.log_textbox.insert("end", "\n".join(self.event_logs))
+        self.log_textbox.see("end")
+        self.log_textbox.configure(state="disabled")
+
+    def open_log_window(self):
+        if self.log_window is not None and self.log_window.winfo_exists():
+            self.log_window.focus()
+            return
+
+        win = ctk.CTkToplevel(self)
+        win.title("Журнал событий — SiteMonitor")
+        win.geometry("760x460")
+        win.minsize(600, 340)
+        win.configure(fg_color=C["bg"])
+        self.log_window = win
+
+        top = ctk.CTkFrame(win, fg_color="transparent")
+        top.pack(fill="x", padx=18, pady=(16, 10))
+
+        ctk.CTkLabel(
+            top, text="Журнал проверок и событий", font=self.font_body_bold, text_color=C["text"]
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            top,
+            text="Очистить",
+            command=self._clear_logs,
+            fg_color=C["btn_ghost"],
+            hover_color=C["red"],
+            text_color=C["text"],
+            font=self.font_small,
+            corner_radius=8,
+            height=30,
+            width=95,
+        ).pack(side="right")
+
+        ctk.CTkButton(
+            top,
+            text="Сохранить .log",
+            command=self._save_logs,
+            fg_color=C["btn_ghost"],
+            hover_color=C["btn_ghost_hover"],
+            text_color=C["text"],
+            font=self.font_small,
+            corner_radius=8,
+            height=30,
+            width=120,
+        ).pack(side="right", padx=(0, 8))
+
+        self.log_textbox = ctk.CTkTextbox(
+            win,
+            fg_color=C["surface"],
+            text_color=C["text"],
+            border_color=C["border"],
+            border_width=1,
+            corner_radius=12,
+            font=self.font_mono,
+        )
+        self.log_textbox.pack(fill="both", expand=True, padx=18, pady=(0, 18))
+        self._refresh_log_window()
+
+    def _clear_logs(self):
+        self.event_logs.clear()
+        self.add_log("INFO", "Журнал очищен пользователем.")
+
+    def _save_logs(self):
+        if not self.event_logs:
+            messagebox.showinfo("Пусто", "Журнал событий пока пуст.")
+            return
+        file_path = filedialog.asksaveasfilename(
+            defaultextension=".log",
+            filetypes=[("Лог-файл", "*.log"), ("Текстовый файл", "*.txt")],
+            initialfile=f"sitemonitor_{datetime.now().strftime('%Y%m%d_%H%M')}.log",
+            title="Сохранить журнал событий",
+        )
+        if not file_path:
+            return
+        try:
+            with open(file_path, "w", encoding="utf-8") as f:
+                f.write("\n".join(self.event_logs) + "\n")
+            messagebox.showinfo("Готово", f"Журнал сохранен:\n{file_path}")
+        except OSError as e:
+            messagebox.showerror("Ошибка сохранения", str(e))
+
+    def play_error_sound(self):
+        if not self.sound_var.get():
+            return
+        now = time.monotonic()
+        # Антиспам: не чаще одного сигнала раз в 2 секунды
+        if now - self.last_beep_ts < 2.0:
+            return
+        self.last_beep_ts = now
+
+        def _beep():
+            try:
+                if winsound is not None:
+                    winsound.Beep(820, 140)
+                else:
+                    self.bell()
+            except Exception:
+                pass
+
+        threading.Thread(target=_beep, daemon=True).start()
+
     def make_stat_card(self, parent, title: str, color: str):
         card = ctk.CTkFrame(
             parent,
@@ -289,26 +462,25 @@ class SiteMonitorApp(ctk.CTk):
         )
         ctk.CTkLabel(
             card, text=title, font=self.font_small, text_color=C["muted"], anchor="w"
-        ).pack(fill="x", padx=18, pady=(13, 2))
+        ).pack(fill="x", padx=18, pady=(12, 2))
 
         val = ctk.CTkLabel(
             card, text="0", font=self.font_stat, text_color=color, anchor="w"
         )
-        val.pack(fill="x", padx=18, pady=(0, 13))
+        val.pack(fill="x", padx=18, pady=(0, 12))
         return card, val
 
     def build_ui(self):
         container = ctk.CTkFrame(self, fg_color="transparent")
-        container.pack(fill="both", expand=True, padx=24, pady=(18, 12))
+        container.pack(fill="both", expand=True, padx=24, pady=(16, 12))
 
         # --- Шапка ---
         header = ctk.CTkFrame(container, fg_color="transparent")
-        header.pack(fill="x", pady=(0, 12))
+        header.pack(fill="x", pady=(0, 10))
 
         left_head = ctk.CTkFrame(header, fg_color="transparent")
         left_head.pack(side="left")
 
-        # Анимированный логотип-индикатор
         logo_box = ctk.CTkFrame(
             left_head,
             fg_color=C["surface"],
@@ -343,7 +515,7 @@ class SiteMonitorApp(ctk.CTk):
 
         ctk.CTkLabel(
             left_head,
-            text="  •  мониторинг доступности сайтов",
+            text="  v2.0  •  мониторинг доступности сайтов",
             font=self.font_body,
             text_color=C["muted"],
         ).pack(side="left", pady=(4, 0))
@@ -358,11 +530,26 @@ class SiteMonitorApp(ctk.CTk):
             font=self.font_btn,
             corner_radius=12,
             height=40,
-            width=176,
+            width=174,
         )
         self.check_btn.pack(side="right")
 
-        # --- Тонкий анимированный прогресс-бар ---
+        ctk.CTkButton(
+            header,
+            text="≡  Журнал",
+            command=self.open_log_window,
+            fg_color=C["btn_ghost"],
+            hover_color=C["btn_ghost_hover"],
+            border_color=C["border"],
+            border_width=1,
+            text_color=C["text"],
+            font=self.font_btn,
+            corner_radius=12,
+            height=40,
+            width=118,
+        ).pack(side="right", padx=(0, 10))
+
+        # --- Прогресс-бар ---
         self.progress_bar = ctk.CTkProgressBar(
             container,
             height=4,
@@ -370,12 +557,12 @@ class SiteMonitorApp(ctk.CTk):
             fg_color=C["surface"],
             progress_color=C["green"],
         )
-        self.progress_bar.pack(fill="x", pady=(0, 14))
+        self.progress_bar.pack(fill="x", pady=(0, 12))
         self.progress_bar.set(0)
 
-        # --- 4 карточки со статистикой ---
+        # --- 4 карточки статистики ---
         stats = ctk.CTkFrame(container, fg_color="transparent")
-        stats.pack(fill="x", pady=(0, 14))
+        stats.pack(fill="x", pady=(0, 12))
         for i in range(4):
             stats.grid_columnconfigure(i, weight=1, uniform="stats")
 
@@ -389,7 +576,7 @@ class SiteMonitorApp(ctk.CTk):
         c3.grid(row=0, column=2, sticky="nsew", padx=(0, 12))
         c4.grid(row=0, column=3, sticky="nsew")
 
-        # --- Панель управления ---
+        # --- Панель добавления и настроек ---
         panel = ctk.CTkFrame(
             container,
             fg_color=C["surface"],
@@ -397,14 +584,14 @@ class SiteMonitorApp(ctk.CTk):
             border_width=1,
             corner_radius=16,
         )
-        panel.pack(fill="x", pady=(0, 14))
+        panel.pack(fill="x", pady=(0, 12))
 
         top_row = ctk.CTkFrame(panel, fg_color="transparent")
         top_row.pack(fill="x", padx=16, pady=(14, 10))
 
         self.url_entry = ctk.CTkEntry(
             top_row,
-            placeholder_text="Введите адрес сайта, например: vk.com",
+            placeholder_text="Введите адрес сайта, например: vk.com или https://example.com",
             height=40,
             corner_radius=10,
             fg_color=C["input"],
@@ -440,7 +627,7 @@ class SiteMonitorApp(ctk.CTk):
         self.timeout_box = ctk.CTkComboBox(
             bot_row,
             values=["1", "3", "5", "10", "15", "30"],
-            width=72,
+            width=68,
             height=32,
             corner_radius=8,
             fg_color=C["input"],
@@ -453,16 +640,16 @@ class SiteMonitorApp(ctk.CTk):
             font=self.font_small,
         )
         self.timeout_box.set("5")
-        self.timeout_box.pack(side="left", padx=(8, 4))
+        self.timeout_box.pack(side="left", padx=(6, 4))
 
         ctk.CTkLabel(
             bot_row, text="сек", font=self.font_small, text_color=C["muted"]
-        ).pack(side="left", padx=(0, 22))
+        ).pack(side="left", padx=(0, 18))
 
         self.auto_var = ctk.BooleanVar(value=False)
         ctk.CTkSwitch(
             bot_row,
-            text="Автопроверка каждые",
+            text="Автопроверка:",
             variable=self.auto_var,
             command=self.toggle_auto_check,
             font=self.font_small,
@@ -476,7 +663,7 @@ class SiteMonitorApp(ctk.CTk):
         self.interval_box = ctk.CTkComboBox(
             bot_row,
             values=["10", "30", "60", "120", "300"],
-            width=76,
+            width=72,
             height=32,
             corner_radius=8,
             fg_color=C["input"],
@@ -489,10 +676,23 @@ class SiteMonitorApp(ctk.CTk):
             font=self.font_small,
         )
         self.interval_box.set("30")
-        self.interval_box.pack(side="left", padx=(8, 4))
+        self.interval_box.pack(side="left", padx=(6, 4))
 
         ctk.CTkLabel(
             bot_row, text="сек", font=self.font_small, text_color=C["muted"]
+        ).pack(side="left", padx=(0, 18))
+
+        self.sound_var = ctk.BooleanVar(value=True)
+        ctk.CTkSwitch(
+            bot_row,
+            text="Звук при ошибке",
+            variable=self.sound_var,
+            font=self.font_small,
+            text_color=C["text"],
+            progress_color=C["accent"],
+            fg_color=C["border"],
+            button_color="#FFFFFF",
+            button_hover_color="#E4E4E7",
         ).pack(side="left")
 
         ctk.CTkButton(
@@ -507,10 +707,10 @@ class SiteMonitorApp(ctk.CTk):
             font=self.font_small,
             corner_radius=10,
             height=34,
-            width=145,
+            width=142,
         ).pack(side="right")
 
-        # --- Список сайтов ---
+        # --- Список сайтов + Поиск и фильтры ---
         list_box = ctk.CTkFrame(
             container,
             fg_color=C["surface"],
@@ -520,8 +720,44 @@ class SiteMonitorApp(ctk.CTk):
         )
         list_box.pack(fill="both", expand=True)
 
+        filter_bar = ctk.CTkFrame(list_box, fg_color="transparent")
+        filter_bar.pack(fill="x", padx=16, pady=(12, 6))
+
+        self.search_entry = ctk.CTkEntry(
+            filter_bar,
+            placeholder_text="Поиск по списку сайтов...",
+            height=34,
+            width=280,
+            corner_radius=9,
+            fg_color=C["input"],
+            border_color=C["border"],
+            border_width=1,
+            text_color=C["text"],
+            placeholder_text_color=C["dim"],
+            font=self.font_small,
+        )
+        self.search_entry.pack(side="left")
+        self.search_entry.bind("<KeyRelease>", lambda _: self.apply_filters())
+
+        self.filter_seg = ctk.CTkSegmentedButton(
+            filter_bar,
+            values=["Все", "Доступны", "Ошибки"],
+            command=lambda _: self.apply_filters(),
+            fg_color=C["input"],
+            selected_color=C["accent"],
+            selected_hover_color=C["accent_hover"],
+            unselected_color=C["input"],
+            unselected_hover_color=C["btn_ghost"],
+            text_color=C["text"],
+            font=self.font_small,
+            height=34,
+            corner_radius=9,
+        )
+        self.filter_seg.set("Все")
+        self.filter_seg.pack(side="right")
+
         col_head = ctk.CTkFrame(list_box, fg_color="transparent")
-        col_head.pack(fill="x", padx=(18, 30), pady=(11, 5))
+        col_head.pack(fill="x", padx=(18, 30), pady=(4, 4))
         self._configure_row_grid(col_head)
 
         headers = [
@@ -550,6 +786,13 @@ class SiteMonitorApp(ctk.CTk):
         )
         self.scroll_list.pack(fill="both", expand=True, padx=10, pady=(0, 8))
 
+        self.empty_label = ctk.CTkLabel(
+            self.scroll_list,
+            text="По выбранному фильтру сайтов нет.",
+            font=self.font_body,
+            text_color=C["dim"],
+        )
+
         # --- Нижняя строка состояния ---
         footer = ctk.CTkFrame(self, fg_color=C["surface"], corner_radius=0, height=34)
         footer.pack(fill="x", side="bottom")
@@ -565,12 +808,12 @@ class SiteMonitorApp(ctk.CTk):
     @staticmethod
     def _configure_row_grid(frame):
         frame.grid_columnconfigure(0, minsize=14)
-        frame.grid_columnconfigure(1, weight=1, minsize=200)
-        frame.grid_columnconfigure(2, minsize=225)
-        frame.grid_columnconfigure(3, minsize=65)
-        frame.grid_columnconfigure(4, minsize=90)
-        frame.grid_columnconfigure(5, minsize=145)
-        frame.grid_columnconfigure(6, minsize=86)
+        frame.grid_columnconfigure(1, weight=1, minsize=190)
+        frame.grid_columnconfigure(2, minsize=220)
+        frame.grid_columnconfigure(3, minsize=62)
+        frame.grid_columnconfigure(4, minsize=86)
+        frame.grid_columnconfigure(5, minsize=142)
+        frame.grid_columnconfigure(6, minsize=122)
 
     def create_site_row(self, url: str):
         card = ctk.CTkFrame(
@@ -580,7 +823,6 @@ class SiteMonitorApp(ctk.CTk):
             border_width=1,
             corner_radius=12,
         )
-        card.pack(fill="x", pady=(0, 7), padx=2)
         self._configure_row_grid(card)
 
         strip = ctk.CTkFrame(card, fg_color=C["dim"], width=4, height=26, corner_radius=2)
@@ -626,6 +868,19 @@ class SiteMonitorApp(ctk.CTk):
 
         ctk.CTkButton(
             actions,
+            text="↻",
+            command=lambda u=url: self.recheck_single_site(u),
+            fg_color=C["btn_ghost"],
+            hover_color=C["green"],
+            text_color=C["text"],
+            font=self.font_body_bold,
+            width=32,
+            height=30,
+            corner_radius=8,
+        ).pack(side="left", padx=(0, 5))
+
+        ctk.CTkButton(
+            actions,
             text="↗",
             command=lambda u=url: webbrowser.open(u),
             fg_color=C["btn_ghost"],
@@ -635,7 +890,7 @@ class SiteMonitorApp(ctk.CTk):
             width=32,
             height=30,
             corner_radius=8,
-        ).pack(side="left", padx=(0, 6))
+        ).pack(side="left", padx=(0, 5))
 
         ctk.CTkButton(
             actions,
@@ -663,11 +918,40 @@ class SiteMonitorApp(ctk.CTk):
             "flash_job": None,
         }
 
-        # Мягкая подсветка карточки при наведении мыши
         hover_targets = (card, url_lbl, badge_wrap, badge, badge_lbl, code_lbl, ping_lbl, time_lbl)
         for widget in hover_targets:
             widget.bind("<Enter>", lambda _, u=url: self._on_row_enter(u))
             widget.bind("<Leave>", lambda _, u=url: self._on_row_leave(u))
+
+    def apply_filters(self):
+        query = self.search_entry.get().strip().lower()
+        mode = self.filter_seg.get()
+
+        self.empty_label.pack_forget()
+        visible_count = 0
+
+        for url in self.sites:
+            w = self.row_widgets.get(url)
+            if not w:
+                continue
+            w["card"].pack_forget()
+
+            matches_query = (not query) or (query in url.lower())
+            tag = self.results.get(url, {}).get("tag")
+
+            if mode == "Доступны":
+                matches_mode = tag == "ok"
+            elif mode == "Ошибки":
+                matches_mode = tag == "err"
+            else:
+                matches_mode = True
+
+            if matches_query and matches_mode:
+                w["card"].pack(fill="x", pady=(0, 7), padx=2)
+                visible_count += 1
+
+        if visible_count == 0:
+            self.empty_label.pack(pady=36)
 
     def _on_row_enter(self, url: str):
         w = self.row_widgets.get(url)
@@ -682,7 +966,6 @@ class SiteMonitorApp(ctk.CTk):
         w = self.row_widgets.get(url)
         if not w or not w["hovered"]:
             return
-        # Проверяем, действительно ли курсор вышел за пределы карточки (а не перешел на текст внутри)
         card = w["card"]
         px, py = self.winfo_pointerxy()
         x1, y1 = card.winfo_rootx(), card.winfo_rooty()
@@ -773,7 +1056,6 @@ class SiteMonitorApp(ctk.CTk):
             if not self.winfo_exists():
                 return
             t = i / steps
-            # Плавное замедление к концу (ease-out)
             eased = 1 - (1 - t) ** 2
             val = round(start + (target - start) * eased)
             self.stat_displayed[key] = val
@@ -791,6 +1073,7 @@ class SiteMonitorApp(ctk.CTk):
         self.row_widgets.clear()
         for url in self.sites:
             self.create_site_row(url)
+        self.apply_filters()
 
     def load_sites(self) -> list:
         if os.path.exists(DATA_FILE):
@@ -851,12 +1134,12 @@ class SiteMonitorApp(ctk.CTk):
         self._ensure_spinner_running()
 
     def add_site(self):
-        url = self.url_entry.get().strip()
-        if not url:
+        raw_url = self.url_entry.get()
+        url, err = normalize_and_validate_url(raw_url)
+        if err:
+            messagebox.showwarning("Некорректный адрес", err)
+            self.add_log("WARN", f"Отклонён некорректный ввод: '{raw_url.strip()}' ({err})")
             return
-
-        if not url.startswith(("http://", "https://")):
-            url = "https://" + url
 
         if url in self.sites:
             messagebox.showinfo("Уже есть", "Этот сайт уже добавлен в список.")
@@ -867,8 +1150,21 @@ class SiteMonitorApp(ctk.CTk):
         self.create_site_row(url)
         self.set_row_pending(url)
         self.url_entry.delete(0, "end")
+        self.apply_filters()
         self.update_stats()
+        self.add_log("INFO", f"Добавлен сайт: {url}")
 
+        timeout = self.get_timeout()
+        threading.Thread(
+            target=self._check_one_and_update, args=(url, timeout), daemon=True
+        ).start()
+
+    def recheck_single_site(self, url: str):
+        if url in self.pending_urls:
+            return
+        self.set_row_pending(url)
+        self.status_label.configure(text=f"Проверяем {url}...")
+        self.add_log("INFO", f"Запущена одиночная проверка: {url}")
         timeout = self.get_timeout()
         threading.Thread(
             target=self._check_one_and_update, args=(url, timeout), daemon=True
@@ -885,8 +1181,10 @@ class SiteMonitorApp(ctk.CTk):
                 self.after_cancel(w["flash_job"])
             w["card"].destroy()
         self.save_sites()
+        self.apply_filters()
         self.update_stats()
         self.status_label.configure(text=f"Удален: {url}")
+        self.add_log("INFO", f"Удален сайт: {url}")
 
     def get_timeout(self) -> float:
         try:
@@ -896,7 +1194,7 @@ class SiteMonitorApp(ctk.CTk):
             return 5.0
 
     def check_site_request(self, url: str, timeout: float) -> dict:
-        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SiteMonitor/3.0"}
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) SiteMonitor/2.0"}
         now = datetime.now().strftime("%H:%M:%S  %d.%m.%Y")
         start = time.perf_counter()
 
@@ -960,6 +1258,7 @@ class SiteMonitorApp(ctk.CTk):
         if url not in self.row_widgets:
             return
 
+        prev_tag = self.results.get(url, {}).get("tag")
         self.results[url] = res
         w = self.row_widgets[url]
         tag = res["tag"]
@@ -979,7 +1278,20 @@ class SiteMonitorApp(ctk.CTk):
         w["time"].configure(text=res["checked_at"], text_color=C["muted"])
 
         self._flash_row_border(url, strip_col)
+        self.apply_filters()
         self.update_stats()
+
+        # Логирование и звуковое уведомление при сбое
+        if tag == "err":
+            self.add_log("ERROR", f"{url} -> {res['status']}")
+            self.play_error_sound()
+        elif prev_tag == "err" and tag == "ok":
+            self.add_log("OK", f"{url} восстановил работу ({res['ping']})")
+        else:
+            self.add_log("OK", f"{url} -> {res['status']} ({res['code']}, {res['ping']})")
+
+        if not from_batch:
+            self.status_label.configure(text=f"Проверен {url}  •  {res['status']}")
 
         if from_batch and self.progress_total > 0:
             self.progress_done += 1
@@ -1001,6 +1313,7 @@ class SiteMonitorApp(ctk.CTk):
             state="disabled", text=f"{SPINNER_FRAMES[0]}  Проверяем...", fg_color=C["border"]
         )
         self.status_label.configure(text="Проверяем сайты...")
+        self.add_log("INFO", f"Запущена пакетная проверка ({len(self.sites)} шт.)")
 
         for url in self.sites:
             self.set_row_pending(url)
@@ -1035,16 +1348,19 @@ class SiteMonitorApp(ctk.CTk):
         self.status_label.configure(
             text=f"Готово ({now})  •  Доступно: {ok_count} из {len(self.sites)}"
         )
+        self.add_log("INFO", f"Пакетная проверка завершена. Доступно: {ok_count} из {len(self.sites)}")
 
     def toggle_auto_check(self):
         if self.auto_var.get():
             self.status_label.configure(text="Автопроверка включена.")
+            self.add_log("INFO", f"Включена автопроверка (интервал: {self.interval_box.get()} сек)")
             self.schedule_auto_check(run_now=True)
         else:
             if self.auto_job is not None:
                 self.after_cancel(self.auto_job)
                 self.auto_job = None
             self.status_label.configure(text="Автопроверка выключена.")
+            self.add_log("INFO", "Автопроверка выключена.")
 
     def schedule_auto_check(self, run_now: bool = False):
         if not self.auto_var.get():
@@ -1085,6 +1401,7 @@ class SiteMonitorApp(ctk.CTk):
                         writer.writerow(
                             [r["url"], r["status"], r["code"], r["ping"], r["checked_at"]]
                         )
+            self.add_log("INFO", f"Экспортирован CSV-отчет: {file_path}")
             messagebox.showinfo("Готово", f"Отчет сохранен:\n{file_path}")
         except OSError as e:
             messagebox.showerror("Ошибка сохранения", str(e))
